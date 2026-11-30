@@ -1,6 +1,11 @@
 package mw.muisa.pcfix
 
+import android.Manifest
+import android.content.Context
+import android.os.Build
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.*
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
@@ -35,6 +40,7 @@ import androidx.compose.ui.unit.dp
 import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
 import mw.muisa.pcfix.data.AppUser
+import mw.muisa.pcfix.data.Tech
 import mw.muisa.pcfix.data.Ticket
 import mw.muisa.pcfix.ui.theme.MuisaDeepGreen
 import mw.muisa.pcfix.ui.theme.MuisaGreen
@@ -212,6 +218,8 @@ fun AuthScreen(register: Boolean, onSwitch: () -> Unit, onBack: () -> Unit) {
         if (register) {
             Field(name, { name = it }, "Full name")
             Field(phone, { phone = it }, "WhatsApp number (e.g. 0999 123 456)", KeyboardType.Phone)
+            Text("We use your WhatsApp number to tell you when your PC is fixed.", style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         Field(email, { email = it }, "Email", KeyboardType.Email)
         Field(pw, { pw = it }, "Password (at least 6 characters)", KeyboardType.Password, true)
@@ -221,7 +229,7 @@ fun AuthScreen(register: Boolean, onSwitch: () -> Unit, onBack: () -> Unit) {
             if (register) {
                 auth.createUserWithEmailAndPassword(email.trim(), pw).addOnSuccessListener { r ->
                     val id = r.user!!.uid
-                    db.collection("users").document(id).set(AppUser(id, name.trim(), phone.trim(), "user", "approved"))
+                    db.collection("users").document(id).set(AppUser(id, name.trim(), phone.trim(), "user", "approved", email = email.trim()))
                     busy = false
                 }.addOnFailureListener { err = friendly(it); busy = false }
             } else {
@@ -240,50 +248,116 @@ fun AuthScreen(register: Boolean, onSwitch: () -> Unit, onBack: () -> Unit) {
 // ---------- user (client) ----------
 @Composable
 fun UserHome(u: AppUser) {
+    val ctx = LocalContext.current
     var tab by remember { mutableStateOf(0) }
+    var tech by remember { mutableStateOf<Tech?>(null) }
     val q = remember(u.uid) { db.collection("tickets").whereEqualTo("clientId", u.uid) }
     val tickets = Live(q, true, ::parseTicket).sortedByDescending { it.createdAt }
+    val techs by rememberUpdatedState(Live(remember { db.collection("technicians").whereEqualTo("active", true) }, parse = ::parseTech))
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
+    LaunchedEffect(Unit) {
+        val p = ctx.getSharedPreferences("muisa", Context.MODE_PRIVATE)
+        if (Build.VERSION.SDK_INT >= 33 && !p.getBoolean("askedNotif", false)) {
+            p.edit().putBoolean("askedNotif", true).apply(); launcher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
     val ready = tickets.count { it.status == "DONE" }
     var prev by remember { mutableStateOf(-1) }
     LaunchedEffect(ready) {
-        val recent = tickets.any { it.status == "DONE" && System.currentTimeMillis() - it.doneAt < 60_000 }
-        if (prev in 0 until ready && recent) say("🎉 Your PC is ready for collection!")
+        val fresh = tickets.firstOrNull { it.status == "DONE" && System.currentTimeMillis() - it.doneAt < 60_000 }
+        if (prev in 0 until ready && fresh != null) {
+            say("🎉 Your PC is ready for collection!")
+            showReadyNotification(ctx, "${fresh.device} (ticket ${fresh.number}) has been fixed. Please collect it.")
+        }
         prev = ready
+    }
+    fun startScan() {
+        if (u.name.isBlank() || u.phone.isBlank()) { say("Please add your name and WhatsApp number in Settings first"); tab = 2; return }
+        scanQr(ctx) { raw ->
+            val t = techs.firstOrNull { it.uid == raw.removePrefix("muisa:") }
+            if (t == null) say("That QR isn't a registered MUISA technician. Please check with the desk.") else tech = t
+        }
     }
     Shell(listOf(NavItem("Home", Icons.Rounded.Home), NavItem("My PCs", Icons.Rounded.Laptop), NavItem("Settings", Icons.Rounded.Settings)),
         tab, { tab = it }) { t ->
-        when (t) { 0 -> UserDash(u, tickets); 1 -> MyPcs(tickets); else -> SettingsTab(u) }
+        when (t) { 0 -> UserDash(u, tickets) { startScan() }; 1 -> MyPcs(tickets) { startScan() }; else -> SettingsTab(u) }
     }
+    val tc = tech
+    if (tc != null) RegisterPcDialog(tc, u) { tech = null }
 }
 
 @Composable
-fun UserDash(u: AppUser, tickets: List<Ticket>) {
+fun UserDash(u: AppUser, tickets: List<Ticket>, onScan: () -> Unit) {
     val active = tickets.firstOrNull { it.status != "COLLECTED" }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = NavPad)) {
         ScreenTitle("Hi, ${u.name.substringBefore(' ')}", "Track your PC here")
         Column(Modifier.padding(16.dp), Arrangement.spacedBy(14.dp)) {
+            Appear {
+                Card(Modifier.fillMaxWidth(), cardShape, CardDefaults.cardColors(MaterialTheme.colorScheme.primaryContainer)) {
+                    Column(Modifier.padding(20.dp), Arrangement.spacedBy(12.dp)) {
+                        Text("Need a PC fixed?", style = MaterialTheme.typography.titleLarge)
+                        Text("Scan a technician's QR code to register your PC with them. You'll be told as soon as it's fixed.")
+                        PillButton("Scan technician QR", icon = Icons.Rounded.QrCodeScanner, onClick = onScan)
+                    }
+                }
+            }
             if (active != null) {
                 Text("Your PC right now", style = MaterialTheme.typography.titleMedium)
                 TicketCard(active)
-            } else {
-                EmptyState(Icons.Rounded.Laptop, "No PC registered yet",
-                    "At the event, give the desk your phone number. Your PC will appear here as soon as it's registered.")
             }
             Text("How it works", style = MaterialTheme.typography.titleLarge)
-            StepRow(Icons.Rounded.QrCodeScanner, "1. Hand over your PC", "A registered technician is matched to it and you get a ticket number.", 0)
+            StepRow(Icons.Rounded.QrCodeScanner, "1. Scan a technician's QR", "Your PC is assigned to them and you get a ticket number.", 0)
             StepRow(Icons.Rounded.Build, "2. We fix it", "Watch the progress live in this app.", 100)
-            StepRow(Icons.Rounded.Notifications, "3. Get notified", "You'll get a WhatsApp message when it's ready.", 200)
+            StepRow(Icons.Rounded.Notifications, "3. Get notified", "You'll get an app notification and a WhatsApp message when it's ready.", 200)
         }
     }
 }
 
 @Composable
-fun MyPcs(tickets: List<Ticket>) = Column(Modifier.fillMaxSize()) {
+fun MyPcs(tickets: List<Ticket>, onScan: () -> Unit) = Column(Modifier.fillMaxSize()) {
     ScreenTitle("My PCs", "${tickets.size} registered")
-    if (tickets.isEmpty()) EmptyState(Icons.Rounded.Laptop, "Nothing here yet", "PCs you hand in at the event will show up here.")
+    Box(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) { OutlinedPill("Register a PC (scan QR)", Icons.Rounded.QrCodeScanner, onScan) }
+    if (tickets.isEmpty()) EmptyState(Icons.Rounded.Laptop, "Nothing here yet", "Scan a technician's QR code to register your first PC.")
     else LazyColumn(Modifier.fillMaxSize(), contentPadding = listPad, verticalArrangement = Arrangement.spacedBy(12.dp)) {
         items(tickets, key = { it.number }) { TicketCard(it, Modifier.animateItem()) }
     }
+}
+
+@Composable
+fun RegisterPcDialog(tech: Tech, me: AppUser, onClose: () -> Unit) {
+    val ctx = LocalContext.current
+    var device by remember { mutableStateOf("") }
+    var issue by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    AlertDialog(onDismissRequest = onClose, title = { Text("Register your PC") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), Arrangement.spacedBy(10.dp)) {
+                Surface(shape = pill, color = MaterialTheme.colorScheme.primaryContainer) {
+                    Row(Modifier.padding(horizontal = 14.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Rounded.Verified, null, tint = MaterialTheme.colorScheme.primary); Spacer(Modifier.width(8.dp))
+                        Text("Technician: ${tech.name}", style = MaterialTheme.typography.titleMedium)
+                    }
+                }
+                Field(device, { device = it }, "Device (e.g. HP laptop)")
+                Field(issue, { issue = it }, "What's wrong? (optional)")
+                Text("We'll use ${listOf(me.name, me.phone, me.email).filter { it.isNotBlank() }.joinToString(" · ")} to tell you when it's ready.",
+                    style = MaterialTheme.typography.bodySmall)
+            }
+        },
+        confirmButton = { TextButton({
+            busy = true
+            val t = createTicket(ctx, tech.uid, tech.name, me.uid, me.name, me.phone, me.email, device.trim(), issue.trim())
+            say("Ticket ${t.number} created — ${tech.name} will fix your PC"); onClose()
+        }, enabled = device.isNotBlank() && !busy) { Text("Register PC") } },
+        dismissButton = { TextButton(onClose) { Text("Cancel") } })
+}
+
+@Composable
+fun HandOverDialog(c: Ticket?, onClose: () -> Unit) {
+    if (c != null) AlertDialog(onDismissRequest = onClose, title = { Text("Check the owner") },
+        text = { Text("Is the person in front of you ${c.clientName}, and can they tell you ticket ${c.number}? This can't be undone.") },
+        confirmButton = { TextButton({ setStatus(c, "COLLECTED"); onClose(); say("${c.number} handed over") }) { Text("Yes, hand over") } },
+        dismissButton = { TextButton(onClose) { Text("Cancel") } })
 }
 
 // ---------- technician ----------
@@ -293,6 +367,7 @@ fun TechHome(u: AppUser) {
     var tab by remember { mutableStateOf(0) }
     val q = remember(u.uid) { db.collection("tickets").whereEqualTo("technicianId", u.uid) }
     val tickets = Live(q, true, ::parseTicket).sortedByDescending { it.createdAt }
+    var confirm by remember { mutableStateOf<Ticket?>(null) }
     Shell(listOf(NavItem("Tickets", Icons.Rounded.ConfirmationNumber), NavItem("My QR", Icons.Rounded.QrCode2), NavItem("Settings", Icons.Rounded.Settings)),
         tab, { tab = it }) { t ->
         when (t) {
@@ -307,7 +382,11 @@ fun TechHome(u: AppUser) {
                                 "IN_REPAIR" -> PillButton("Done — tell the client on WhatsApp", icon = Icons.Rounded.CheckCircle) {
                                     setStatus(tk, "DONE", mapOf("doneAt" to System.currentTimeMillis())); notifyWhatsApp(ctx, tk)
                                 }
-                                "DONE" -> OutlinedPill(if (tk.notified) "Message sent — send again" else "Notify on WhatsApp", Icons.Rounded.Notifications) { notifyWhatsApp(ctx, tk) }
+                                "DONE" -> {
+                                    OutlinedPill(if (tk.notified) "Message sent — send again" else "Notify on WhatsApp", Icons.Rounded.Notifications) { notifyWhatsApp(ctx, tk) }
+                                    if (tk.clientEmail.isNotBlank()) OutlinedPill("Notify by email", Icons.Rounded.Email) { emailClient(ctx, tk) }
+                                    PillButton("Hand over to client", icon = Icons.Rounded.Verified) { confirm = tk }
+                                }
                             }
                         }
                     }
@@ -317,6 +396,7 @@ fun TechHome(u: AppUser) {
             else -> SettingsTab(u)
         }
     }
+    HandOverDialog(confirm) { confirm = null }
 }
 
 @Composable
@@ -366,6 +446,7 @@ fun IntakeTab(users: List<AppUser>) {
     var phone by remember { mutableStateOf("") }
     var device by remember { mutableStateOf("") }
     var issue by remember { mutableStateOf("") }
+    var email by remember { mutableStateOf("") }
     var last by remember { mutableStateOf<Ticket?>(null) }
     val linked = if (phone.count { it.isDigit() } >= 9)
         users.firstOrNull { it.status != "removed" && it.phone.isNotBlank() && waNumber(it.phone) == waNumber(phone) } else null
@@ -395,18 +476,15 @@ fun IntakeTab(users: List<AppUser>) {
                     if (phone.count { it.isDigit() } >= 9) Text(
                         if (linked != null) "✔ Linked to app account: ${linked.name}" else "No app account with this number — they'll still get WhatsApp updates.",
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Field(email, { email = it }, "Client email (optional)", KeyboardType.Email)
                     Field(device, { device = it }, "Device (e.g. HP laptop)")
                     Field(issue, { issue = it }, "Issue (optional)")
                     PillButton("Create ticket", enabled = t0 != null && name.isNotBlank() && phone.isNotBlank() && device.isNotBlank(),
                         icon = Icons.Rounded.ConfirmationNumber) {
                         if (t0 != null) {
-                            val n = nextTicketNumber(ctx)
-                            val t = Ticket(number = n, technicianId = t0.uid, technicianName = t0.name, clientId = linked?.uid ?: "",
-                                clientName = name.trim(), clientPhone = phone.trim(), device = device.trim(), issue = issue.trim(),
-                                createdAt = System.currentTimeMillis())
-                            db.collection("tickets").document(n).set(t)
-                            last = t; tech = null; name = ""; phone = ""; device = ""; issue = ""
-                            say("Ticket $n created")
+                            val t = createTicket(ctx, t0.uid, t0.name, linked?.uid ?: "", name.trim(), phone.trim(), email.trim(), device.trim(), issue.trim())
+                            last = t; tech = null; name = ""; phone = ""; email = ""; device = ""; issue = ""
+                            say("Ticket ${t.number} created")
                         }
                     }
                 }
@@ -455,12 +533,7 @@ fun TicketsTab(tickets: List<Ticket>) {
             }
         }
     }
-    val c = confirm
-    if (c != null) AlertDialog(onDismissRequest = { confirm = null },
-        title = { Text("Check the owner") },
-        text = { Text("Is the person in front of you ${c.clientName}, and can they tell you ticket ${c.number}? This can't be undone.") },
-        confirmButton = { TextButton({ setStatus(c, "COLLECTED"); confirm = null; say("${c.number} handed over") }) { Text("Yes, hand over") } },
-        dismissButton = { TextButton({ confirm = null }) { Text("Cancel") } })
+    HandOverDialog(confirm) { confirm = null }
 }
 
 @Composable
@@ -473,9 +546,13 @@ fun AdminTab(users: List<AppUser>, tickets: List<Ticket>, me: AppUser) {
     var adding by remember { mutableStateOf(false) }
     var qrFor by remember { mutableStateOf<AppUser?>(null) }
     var removing by remember { mutableStateOf<AppUser?>(null) }
+    var open by remember { mutableStateOf(setOf<String>()) }
     val active = users.filter { it.status != "removed" }
     val applicants = active.filter { it.role == "user" && it.wantsTech }
     val team = active.filter { it.role != "user" }.sortedBy { it.name }
+    // keep the public technician list (what users see when scanning) in sync with the team
+    val techKey = team.filter { it.role == "technician" }.joinToString { it.uid + it.name }
+    LaunchedEffect(techKey) { team.filter { it.role == "technician" }.forEach { setTech(it.uid, it.name, true) } }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = listPad, verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item { ScreenTitle("Admin", "Manage your team") }
         item {
@@ -489,25 +566,35 @@ fun AdminTab(users: List<AppUser>, tickets: List<Ticket>, me: AppUser) {
         item { PillButton("Add technician manually", icon = Icons.Rounded.PersonAdd) { adding = true } }
         if (applicants.isNotEmpty()) item { Text("Technician applications", style = MaterialTheme.typography.titleLarge) }
         items(applicants, key = { "a" + it.uid }) { u ->
-            SectionCard(u.name, ) {
-                Text(u.phone, style = MaterialTheme.typography.bodySmall)
+            SectionCard(u.name) {
+                Text(listOf(u.phone, u.email).filter { it.isNotBlank() }.joinToString(" · "), style = MaterialTheme.typography.bodySmall)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button({ db.collection("users").document(u.uid).update(mapOf("role" to "technician", "wantsTech" to false)); say("${u.name} is now a technician") }) { Text("Approve") }
+                    Button({ approveTech(u); say("${u.name} is now a technician") }) { Text("Approve") }
                     OutlinedButton({ db.collection("users").document(u.uid).update("wantsTech", false); say("Application declined") }) { Text("Decline") }
                 }
             }
         }
-        item { Text("Team", style = MaterialTheme.typography.titleLarge) }
+        item { Text("Team and their assigned PCs", style = MaterialTheme.typography.titleLarge) }
         items(team, key = { it.uid }) { u ->
-            val open = tickets.count { it.technicianId == u.uid && it.status != "COLLECTED" }
+            val mine = tickets.filter { it.technicianId == u.uid }
+            val openN = mine.count { it.status != "COLLECTED" }
             Card(Modifier.fillMaxWidth().animateItem(), cardShape, CardDefaults.cardColors(MaterialTheme.colorScheme.surface)) {
                 Column(Modifier.padding(16.dp), Arrangement.spacedBy(6.dp)) {
                     Text(u.name, style = MaterialTheme.typography.titleMedium)
-                    Text("${u.phone} · ${u.role} · $open open tickets", style = MaterialTheme.typography.bodySmall)
+                    Text(listOf(u.phone, u.email, u.role).filter { it.isNotBlank() }.joinToString(" · "), style = MaterialTheme.typography.bodySmall)
+                    if (mine.isNotEmpty()) TextButton({ open = if (u.uid in open) open - u.uid else open + u.uid }) {
+                        Text("Assigned users: ${mine.size} ($openN open) ${if (u.uid in open) "▲" else "▼"}")
+                    }
+                    AnimatedVisibility(u.uid in open) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            mine.forEach { t ->
+                                Text("${t.number} · ${t.clientName} · ${t.clientPhone} · ${t.device} · ${statusLabel(t.status)}",
+                                    style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                    }
                     Row(Modifier.horizontalScroll(rememberScrollState()), Arrangement.spacedBy(8.dp)) {
-                        if (u.role != "admin") OutlinedButton({
-                            db.collection("users").document(u.uid).update("role", if (u.role == "desk") "technician" else "desk")
-                        }) { Text(if (u.role == "desk") "Make technician" else "Make desk") }
+                        if (u.role != "admin") OutlinedButton({ toggleRole(u) }) { Text(if (u.role == "desk") "Make technician" else "Make desk") }
                         if (u.role == "technician") OutlinedButton({ qrFor = u }) { Text("Show QR") }
                         if (u.uid != me.uid) OutlinedButton({ removing = u }) { Text("Remove") }
                     }
@@ -522,8 +609,8 @@ fun AdminTab(users: List<AppUser>, tickets: List<Ticket>, me: AppUser) {
         confirmButton = { TextButton({ qrFor = null }) { Text("Close") } })
     val r = removing
     if (r != null) AlertDialog(onDismissRequest = { removing = null }, title = { Text("Remove ${r.name}?") },
-        text = { Text("They will stop counting as registered. Their tickets are kept. Open tickets: ${tickets.count { it.technicianId == r.uid && it.status != "COLLECTED" }}.") },
-        confirmButton = { TextButton({ db.collection("users").document(r.uid).update("status", "removed"); removing = null; say("${r.name} removed") }) { Text("Remove") } },
+        text = { Text("They will stop counting as a technician. Their tickets are kept. Open tickets: ${tickets.count { it.technicianId == r.uid && it.status != "COLLECTED" }}.") },
+        confirmButton = { TextButton({ removeUser(r); removing = null; say("${r.name} removed") }) { Text("Remove") } },
         dismissButton = { TextButton({ removing = null }) { Text("Cancel") } })
 }
 
@@ -531,14 +618,15 @@ fun AdminTab(users: List<AppUser>, tickets: List<Ticket>, me: AppUser) {
 fun AddDialog(onClose: () -> Unit) {
     var name by remember { mutableStateOf("") }
     var phone by remember { mutableStateOf("") }
+    var email by remember { mutableStateOf("") }
+    val ok = name.isNotBlank() && phone.count { it.isDigit() } >= 9 && email.contains("@")
     AlertDialog(onDismissRequest = onClose, title = { Text("Add technician") },
-        text = { Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Field(name, { name = it }, "Full name"); Field(phone, { phone = it }, "Phone", KeyboardType.Phone) } },
-        confirmButton = { TextButton({
-            val id = UUID.randomUUID().toString()
-            db.collection("users").document(id).set(AppUser(id, name.trim(), phone.trim(), "technician", "approved", true))
-            say("${name.trim()} added"); onClose()
-        }, enabled = name.isNotBlank()) { Text("Add") } },
+        text = { Column(Modifier.verticalScroll(rememberScrollState()), Arrangement.spacedBy(8.dp)) {
+            Field(name, { name = it }, "Full name")
+            Field(phone, { phone = it }, "WhatsApp number", KeyboardType.Phone)
+            Field(email, { email = it }, "Email", KeyboardType.Email)
+        } },
+        confirmButton = { TextButton({ addTechnician(name.trim(), phone.trim(), email.trim()); say("${name.trim()} added"); onClose() }, enabled = ok) { Text("Add") } },
         dismissButton = { TextButton(onClose) { Text("Cancel") } })
 }
 
@@ -556,8 +644,11 @@ fun SettingsTab(u: AppUser) {
             SectionCard("Profile") {
                 Field(name, { name = it }, "Full name")
                 Field(phone, { phone = it }, "Phone / WhatsApp", KeyboardType.Phone)
+                if (u.email.isNotBlank()) Text("Email: ${u.email}", style = MaterialTheme.typography.bodySmall)
                 PillButton("Save changes", enabled = changed && name.isNotBlank(), icon = Icons.Rounded.Save) {
-                    db.collection("users").document(u.uid).update(mapOf("name" to name.trim(), "phone" to phone.trim())); say("Profile saved")
+                    db.collection("users").document(u.uid).update(mapOf("name" to name.trim(), "phone" to phone.trim()))
+                    if (u.role == "technician") db.collection("technicians").document(u.uid).update("name", name.trim())
+                    say("Profile saved")
                 }
             }
             SectionCard("Appearance") {
@@ -577,7 +668,7 @@ fun SettingsTab(u: AppUser) {
                     }
                 }
             }
-            SectionCard("About") { Text("MUISA PC Fix · version 0.2\nMzuzu University ICT Student Association", style = MaterialTheme.typography.bodyMedium) }
+            SectionCard("About") { Text("MUISA PC Fix · version 0.3\nMzuzu University ICT Student Association", style = MaterialTheme.typography.bodyMedium) }
             OutlinedPill("Sign out", Icons.AutoMirrored.Rounded.Logout) { confirmOut = true }
         }
     }

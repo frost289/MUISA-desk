@@ -1,6 +1,16 @@
 package mw.muisa.pcfix
 
+import android.annotation.SuppressLint
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
+import android.os.Build
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import com.google.firebase.firestore.SetOptions
+import java.util.UUID
+import mw.muisa.pcfix.data.Tech
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
@@ -24,6 +34,7 @@ import mw.muisa.pcfix.data.Ticket
 val db: FirebaseFirestore get() = FirebaseFirestore.getInstance()
 
 fun parseTicket(d: DocumentSnapshot) = d.toObject(Ticket::class.java)!!.copy(number = d.id)
+fun parseTech(d: DocumentSnapshot) = d.toObject(Tech::class.java)!!.copy(uid = d.id)
 fun parseUser(d: DocumentSnapshot) = d.toObject(AppUser::class.java)!!.copy(uid = d.id)
 
 // Global UI state: snackbar message, theme choice, unsynced-writes flag
@@ -82,13 +93,70 @@ fun waNumber(phone: String): String {
     return when { d.startsWith("265") -> d; d.startsWith("0") -> "265" + d.drop(1); else -> "265$d" }
 }
 
+fun readyMessage(t: Ticket) = "Hi ${t.clientName}, your ${t.device.ifBlank { "PC" }} (ticket ${t.number}) has been fixed by " +
+    "${t.technicianName}. Please collect it and bring your ticket number."
+
 fun notifyWhatsApp(ctx: Context, t: Ticket) {
-    val msg = "Hi ${t.clientName}, your ${t.device.ifBlank { "PC" }} (ticket ${t.number}) has been fixed by " +
-        "${t.technicianName}. Please come to the MUISA desk to collect it and bring your ticket number."
     try {
-        ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://wa.me/${waNumber(t.clientPhone)}?text=${Uri.encode(msg)}")))
+        ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://wa.me/${waNumber(t.clientPhone)}?text=${Uri.encode(readyMessage(t))}")))
     } catch (_: Exception) {}
     db.collection("tickets").document(t.number).update("notified", true)
+}
+
+fun emailClient(ctx: Context, t: Ticket) {
+    val i = Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:${t.clientEmail}"))
+        .putExtra(Intent.EXTRA_SUBJECT, "Your PC is ready (ticket ${t.number})").putExtra(Intent.EXTRA_TEXT, readyMessage(t))
+    try { ctx.startActivity(i) } catch (_: Exception) {}
+}
+
+@SuppressLint("MissingPermission")
+fun showReadyNotification(ctx: Context, text: String) {
+    val nm = NotificationManagerCompat.from(ctx)
+    if (Build.VERSION.SDK_INT >= 26) nm.createNotificationChannel(NotificationChannel("ready", "PC ready", NotificationManager.IMPORTANCE_HIGH))
+    val pi = PendingIntent.getActivity(ctx, 0, Intent(ctx, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+    val n = NotificationCompat.Builder(ctx, "ready").setSmallIcon(android.R.drawable.ic_dialog_info)
+        .setContentTitle("Your PC is ready").setContentText(text).setContentIntent(pi).setAutoCancel(true).build()
+    try { nm.notify(System.currentTimeMillis().toInt(), n) } catch (_: SecurityException) {}
+}
+
+fun createTicket(ctx: Context, techId: String, techName: String, clientId: String, clientName: String,
+                 phone: String, email: String, device: String, issue: String): Ticket {
+    val n = nextTicketNumber(ctx)
+    val t = Ticket(number = n, technicianId = techId, technicianName = techName, clientId = clientId, clientName = clientName,
+        clientPhone = phone, clientEmail = email, device = device, issue = issue, createdAt = System.currentTimeMillis())
+    db.collection("tickets").document(n).set(t)
+    return t
+}
+
+// ---- team management (keeps the public `technicians` list in step with `users`)
+fun setTech(uid: String, name: String, active: Boolean) {
+    db.collection("technicians").document(uid).set(mapOf("name" to name, "active" to active), SetOptions.merge())
+}
+fun approveTech(u: AppUser) {
+    val b = db.batch()
+    b.update(db.collection("users").document(u.uid), mapOf("role" to "technician", "wantsTech" to false))
+    b.set(db.collection("technicians").document(u.uid), mapOf("name" to u.name, "active" to true), SetOptions.merge())
+    b.commit()
+}
+fun toggleRole(u: AppUser) {
+    val toDesk = u.role == "technician"
+    val b = db.batch()
+    b.update(db.collection("users").document(u.uid), "role", if (toDesk) "desk" else "technician")
+    b.set(db.collection("technicians").document(u.uid), mapOf("name" to u.name, "active" to !toDesk), SetOptions.merge())
+    b.commit()
+}
+fun removeUser(u: AppUser) {
+    val b = db.batch()
+    b.update(db.collection("users").document(u.uid), "status", "removed")
+    b.set(db.collection("technicians").document(u.uid), mapOf("name" to u.name, "active" to false), SetOptions.merge())
+    b.commit()
+}
+fun addTechnician(name: String, phone: String, email: String) {
+    val id = UUID.randomUUID().toString()
+    val b = db.batch()
+    b.set(db.collection("users").document(id), AppUser(id, name, phone, "technician", "approved", true, email = email))
+    b.set(db.collection("technicians").document(id), mapOf("name" to name, "active" to true))
+    b.commit()
 }
 
 fun qrBitmap(text: String): ImageBitmap {

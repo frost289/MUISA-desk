@@ -17,10 +17,21 @@ service cloud.firestore {
                     && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'phone', 'wantsTech'])));
       allow delete: if signedIn() && role() == 'admin';
     }
+
+    // Public list of technician names (no phone/email) so users can scan a QR, even offline
+    match /technicians/{id} {
+      allow read: if signedIn();
+      allow write: if signedIn() && (role() == 'admin' || (request.auth.uid == id && role() == 'technician'
+                    && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name'])));
+    }
+
     match /tickets/{id} {
       allow read: if signedIn() && (staff() || resource.data.technicianId == request.auth.uid
                   || resource.data.clientId == request.auth.uid);
-      allow create: if staff();
+      // staff create tickets at the desk; users register their own PC with an active technician
+      allow create: if staff() || (signedIn() && request.resource.data.clientId == request.auth.uid
+                    && request.resource.data.status == 'REGISTERED'
+                    && get(/databases/$(db)/documents/technicians/$(request.resource.data.technicianId)).data.active == true);
       allow update: if staff() || (signedIn() && role() == 'technician'
                     && resource.data.technicianId == request.auth.uid);
       allow delete: if signedIn() && role() == 'admin';
