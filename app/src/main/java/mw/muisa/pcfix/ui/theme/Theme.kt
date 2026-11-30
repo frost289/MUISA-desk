@@ -1,0 +1,29 @@
+package mw.muisa.pcfix.ui.theme
+
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.material3.*
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.graphics.Color
+
+// Palette taken from the MUISA logo (greens) + the yellow accent from the design reference
+val MuisaGreen = Color(0xFF2E9E4A)
+val MuisaDeepGreen = Color(0xFF1B5E32)
+val MuisaLime = Color(0xFF8BC34A)
+val MuisaYellow = Color(0xFFFFD54F)
+
+private val Light = lightColorScheme(
+    primary = MuisaGreen, onPrimary = Color.White,
+    primaryContainer = Color(0xFFD7F0DC), onPrimaryContainer = MuisaDeepGreen,
+    secondary = MuisaDeepGreen, tertiary = MuisaYellow,
+    background = Color(0xFFF4FAF5), surface = Color.White,
+)
+private val Dark = darkColorScheme(
+    primary = MuisaLime, onPrimary = Color(0xFF0B2914),
+    primaryContainer = MuisaDeepGreen, onPrimaryContainer = Color(0xFFD7F0DC),
+    secondary = MuisaGreen, tertiary = MuisaYellow,
+    background = Color(0xFF0F1A13), surface = Color(0xFF16231B),
+)
+
+@Composable
+fun MuisaTheme(dark: Boolean = isSystemInDarkTheme(), content: @Composable () -> Unit) =
+    MaterialTheme(colorScheme = if (dark) Dark else Light, content = content)
