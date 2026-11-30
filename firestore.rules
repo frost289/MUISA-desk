@@ -7,13 +7,19 @@ service cloud.firestore {
 
     match /users/{uid} {
       allow read: if signedIn() && (request.auth.uid == uid || staff());
+      // anyone can create their own plain "user" profile; admins can add technicians
       allow create: if signedIn() && ((request.auth.uid == uid
-                    && request.resource.data.role == 'technician'
-                    && request.resource.data.status == 'pending') || role() == 'admin');
-      allow update, delete: if signedIn() && role() == 'admin';
+                    && request.resource.data.role == 'user'
+                    && request.resource.data.status == 'approved'
+                    && request.resource.data.wantsTech == false) || role() == 'admin');
+      // users may edit only their name/phone and apply for technician; admins change anything
+      allow update: if signedIn() && (role() == 'admin' || (request.auth.uid == uid
+                    && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'phone', 'wantsTech'])));
+      allow delete: if signedIn() && role() == 'admin';
     }
     match /tickets/{id} {
-      allow read: if signedIn() && (staff() || resource.data.technicianId == request.auth.uid);
+      allow read: if signedIn() && (staff() || resource.data.technicianId == request.auth.uid
+                  || resource.data.clientId == request.auth.uid);
       allow create: if staff();
       allow update: if staff() || (signedIn() && role() == 'technician'
                     && resource.data.technicianId == request.auth.uid);

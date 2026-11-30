@@ -9,6 +9,9 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.FirebaseNetworkException
+import com.google.firebase.auth.*
+import com.google.firebase.firestore.MetadataChanges
 import com.google.firebase.firestore.Query
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
@@ -23,14 +26,38 @@ val db: FirebaseFirestore get() = FirebaseFirestore.getInstance()
 fun parseTicket(d: DocumentSnapshot) = d.toObject(Ticket::class.java)!!.copy(number = d.id)
 fun parseUser(d: DocumentSnapshot) = d.toObject(AppUser::class.java)!!.copy(uid = d.id)
 
+// Global UI state: snackbar message, theme choice, unsynced-writes flag
+val message = mutableStateOf<String?>(null)
+fun say(s: String) { message.value = s }
+val themeMode = mutableStateOf("system")
+val pendingWrites = mutableStateOf(false)
+
+fun saveTheme(ctx: Context, mode: String) {
+    ctx.getSharedPreferences("muisa", Context.MODE_PRIVATE).edit().putString("theme", mode).apply()
+    themeMode.value = mode
+}
+
 @Composable
-fun <T> Live(q: Query, parse: (DocumentSnapshot) -> T): List<T> {
+fun <T> Live(q: Query, trackSync: Boolean = false, parse: (DocumentSnapshot) -> T): List<T> {
     var items by remember { mutableStateOf(emptyList<T>()) }
     DisposableEffect(q) {
-        val r = q.addSnapshotListener { s, _ -> if (s != null) items = s.documents.map(parse) }
+        val r = q.addSnapshotListener(MetadataChanges.INCLUDE) { s, _ ->
+            if (s != null) {
+                items = s.documents.map(parse)
+                if (trackSync) pendingWrites.value = s.metadata.hasPendingWrites()
+            }
+        }
         onDispose { r.remove() }
     }
     return items
+}
+
+fun friendly(e: Exception): String = when (e) {
+    is FirebaseNetworkException -> "No internet connection. Connect once to sign in or register."
+    is FirebaseAuthUserCollisionException -> "That email is already registered. Try logging in instead."
+    is FirebaseAuthWeakPasswordException -> "Choose a stronger password (at least 6 characters)."
+    is FirebaseAuthInvalidCredentialsException, is FirebaseAuthInvalidUserException -> "Email or password is incorrect. Please check and try again."
+    else -> "Something went wrong. Please try again."
 }
 
 fun statusLabel(s: String) = when (s) {
